@@ -1,0 +1,258 @@
+gradle.taskGraph.whenReady { graph ->
+    def bySubproject = [:].withDefault { [] }
+    graph.allTasks.each { t ->
+        if (t.class.name.contains('KotlinCompile')) {
+            try { t.compilerOptions?.allWarningsAsErrors?.set(false) } catch (ignored) {}
+            try { t.kotlinOptions?.allWarningsAsErrors = false } catch (ignored) {}
+        } else if (t instanceof org.gradle.api.tasks.compile.JavaCompile) {
+            try {
+                def args = t.options?.compilerArgs
+                if (args != null) {
+                    def cleaned = []
+                    def skipNext = false
+                    args.each { a ->
+                        if (skipNext) { skipNext = false }
+                        else if (a == '-Werror') { }
+                        else if (a == '--release') { skipNext = true }
+                        else if (a != null && a.toString().startsWith('--release=')) { }
+                        else { cleaned << a }
+                    }
+                    t.options.compilerArgs = cleaned
+                }
+            } catch (ignored) {}
+            try { t.options?.release?.set((Integer) null) } catch (ignored) {}
+            def zfJarFile = null
+            try {
+                def sdkHome = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT') ?: '/usr/local/lib/android/sdk'
+                def pDir = new File(sdkHome, 'platforms')
+                if (pDir.isDirectory()) {
+                    def candidates = pDir.listFiles()?.collect { d ->
+                        def m = (d.name =~ /^android-(\d+(?:\.\d+)?)$/)
+                        def j = new File(d, 'android.jar')
+                        (m.matches() && j.isFile()) ? [sdk: (m[0][1].toDouble()), jar: j] : null
+                    }?.findAll { it != null }?.sort { -it.sdk }
+                    if (candidates && !candidates.isEmpty()) {
+                        zfJarFile = candidates.find { it.sdk == 35.0d }?.jar ?: candidates.find { it.sdk == 34.0d }?.jar ?: candidates[0].jar
+                    }
+                }
+            } catch (ignored) {}
+            def zfJarFc = (zfJarFile != null) ? t.project.files(zfJarFile) : null
+            t.doFirst { task ->
+                try { task.options?.release?.set((Integer) null) } catch (ignored) {}
+                try {
+                    def args = task.options?.compilerArgs
+                    if (args != null) {
+                        def cleaned = []
+                        def skipNext = false
+                        args.each { a ->
+                            if (skipNext) { skipNext = false }
+                            else if (a == '--release') { skipNext = true }
+                            else if (a != null && a.toString().startsWith('--release=')) { }
+                            else { cleaned << a }
+                        }
+                        task.options.compilerArgs = cleaned
+                    }
+                } catch (ignored) {}
+                try {
+                    def inClasspath = false
+                    try {
+                        task.classpath?.files?.each { f -> if (f.name == 'android.jar') inClasspath = true }
+                    } catch (ignored) {}
+                    def bootAndroidFiles = []
+                    try {
+                        task.options?.bootstrapClasspath?.files?.each { f ->
+                            if (f.name == 'android.jar') bootAndroidFiles << f
+                        }
+                    } catch (ignored) {}
+                    def tgtVer = 8
+                    try {
+                        def tv = org.gradle.api.JavaVersion.toVersion(task.targetCompatibility ?: '1.8')
+                        tgtVer = Integer.parseInt(tv.majorVersion)
+                    } catch (ignored) {}
+                    if (!inClasspath && (bootAndroidFiles.isEmpty() || tgtVer >= 9)) {
+                        if (zfJarFc != null) {
+                            task.classpath = (task.classpath == null) ? zfJarFc : (task.classpath + zfJarFc)
+                        }
+                    }
+                } catch (ignored) {}
+            }
+        }
+        def idx = t.path.lastIndexOf(':')
+        def prefix = idx >= 0 ? t.path.substring(0, idx + 1) : ':'
+        bySubproject[prefix] << t
+    }
+    bySubproject.each { prefix, tasks ->
+        def javaTasks = tasks.findAll { it instanceof org.gradle.api.tasks.compile.JavaCompile }
+        def kotlinTasks = tasks.findAll { it.class.name.contains('KotlinCompile') }
+        if (javaTasks.isEmpty() || kotlinTasks.isEmpty()) return
+        def javaTargets = javaTasks.collect {
+            try { it.targetCompatibility ? org.gradle.api.JavaVersion.toVersion(it.targetCompatibility) : null } catch (ignored) { null }
+        }.findAll { it != null }
+        def kotlinTargets = kotlinTasks.collect { kt ->
+            def raw = null
+            try { raw = kt.compilerOptions?.jvmTarget?.orNull?.target } catch (ignored) {}
+            if (!raw) { try { raw = kt.kotlinOptions?.jvmTarget } catch (ignored) {} }
+            try { raw ? org.gradle.api.JavaVersion.toVersion(raw) : null } catch (ignored) { null }
+        }.findAll { it != null }
+        if (javaTargets.isEmpty() || kotlinTargets.isEmpty()) return
+        def maxJava = javaTargets.max()
+        def maxKotlin = kotlinTargets.max()
+        if (maxJava < maxKotlin) {
+            def targetStr = maxKotlin.toString()
+            javaTasks.each { jt ->
+                try {
+                    if (org.gradle.api.JavaVersion.toVersion(jt.targetCompatibility ?: '1.8') < maxKotlin) {
+                        jt.sourceCompatibility = targetStr
+                        jt.targetCompatibility = targetStr
+                    }
+                } catch (ignored) {}
+            }
+        } else if (maxKotlin < maxJava) {
+            def targetStr = maxJava.toString()
+            kotlinTasks.each { kt ->
+                try {
+                    def enumCls = kt.class.classLoader.loadClass('org.jetbrains.kotlin.gradle.dsl.JvmTarget')
+                    kt.compilerOptions?.jvmTarget?.set(enumCls.fromTarget(targetStr))
+                } catch (ignored) {
+                    try { kt.kotlinOptions?.jvmTarget = targetStr } catch (ignored2) {}
+                }
+            }
+        }
+    }
+}
+
+def applyZipForgeAndroidConfig = { androidExt ->
+    if (androidExt == null) return
+    try {
+        def curSdk = null
+        try { curSdk = androidExt.compileSdk } catch (ignored) {}
+        if (curSdk == null || ((curSdk as int) <= 0)) {
+            def sdkHome = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+            def chosen = 35
+            if (sdkHome) {
+                def pDir = new File(sdkHome, 'platforms')
+                if (pDir.isDirectory()) {
+                    def nums = pDir.listFiles()?.collect { f ->
+                        def m = (f.name =~ /^android-(\d+)$/)
+                        (m.matches() && new File(f, 'android.jar').isFile()) ? (m[0][1] as int) : null
+                    }?.findAll { it != null }
+                    if (nums && !nums.isEmpty()) {
+                        chosen = nums.contains(36) ? 36 : (nums.contains(35) ? 35 : (nums.contains(34) ? 34 : nums.max()))
+                    }
+                }
+            }
+            try { androidExt.compileSdk = chosen } catch (ignored) {
+                try { androidExt.compileSdkVersion(chosen) } catch (ignored2) {}
+            }
+        }
+    } catch (ignored) {}
+    try {
+        def playTarget = 36
+        def curCompile2 = null
+        try { curCompile2 = androidExt.compileSdk } catch (ignored) {}
+        if (curCompile2 != null && (curCompile2 as int) >= 34 && (curCompile2 as int) < playTarget) {
+            def sdkHome3 = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+            def has36 = false
+            if (sdkHome3) {
+                has36 = new File(sdkHome3, 'platforms/android-36/android.jar').isFile()
+            }
+            if (has36) {
+                try { androidExt.compileSdk = playTarget } catch (ignored) {
+                    try { androidExt.compileSdkVersion(playTarget) } catch (ignored2) {}
+                }
+            }
+        }
+        try {
+            def curTargetSdk = null
+            try { curTargetSdk = androidExt.defaultConfig.targetSdk } catch (ignored) {}
+            if (curTargetSdk == null || (curTargetSdk as int) < playTarget) {
+                try { androidExt.defaultConfig.targetSdk = playTarget } catch (ignored) {
+                    try { androidExt.defaultConfig.targetSdkVersion(playTarget) } catch (ignored2) {}
+                }
+            }
+        } catch (ignored) {}
+    } catch (ignored) {}
+    try {
+        def jvmMajor = 17
+        try { jvmMajor = Integer.parseInt(org.gradle.api.JavaVersion.current().majorVersion) } catch (ignored) {}
+        def curTarget = null
+        try { curTarget = androidExt.compileOptions?.targetCompatibility } catch (ignored) {}
+        def curMajor = 8
+        if (curTarget != null) {
+            try { curMajor = Integer.parseInt(org.gradle.api.JavaVersion.toVersion(curTarget).majorVersion) } catch (ignored) {}
+        }
+        def desiredMajor = Math.min(Math.max(curMajor, 17), Math.max(jvmMajor, 17))
+        def desiredVer = org.gradle.api.JavaVersion.toVersion(Integer.toString(desiredMajor))
+        try { androidExt.compileOptions.sourceCompatibility = desiredVer } catch (ignored) {}
+        try { androidExt.compileOptions.targetCompatibility = desiredVer } catch (ignored) {}
+    } catch (ignored) {}
+    try { androidExt.defaultConfig.applicationId = 'com.zipforge.glassmusic' } catch (ignored) {}
+    try { androidExt.defaultConfig.versionCode = 1 } catch (ignored) {}
+    try { androidExt.defaultConfig.versionName = '1.0.0' } catch (ignored) {}
+    try { androidExt.lint.abortOnError = false; androidExt.lint.checkReleaseBuilds = false } catch (ignored) {}
+    try { androidExt.lintOptions.abortOnError = false; androidExt.lintOptions.checkReleaseBuilds = false } catch (ignored) {}
+}
+
+allprojects { proj ->
+    proj.pluginManager.withPlugin('com.android.application') {
+        def ac = proj.extensions.findByName('androidComponents')
+        if (ac != null) {
+            try {
+                ac.finalizeDsl { androidExt -> applyZipForgeAndroidConfig(androidExt) }
+            } catch (ignored) {
+                proj.afterEvaluate { applyZipForgeAndroidConfig(proj.extensions.findByName('android')) }
+            }
+        } else {
+            proj.afterEvaluate { applyZipForgeAndroidConfig(proj.extensions.findByName('android')) }
+        }
+    }
+    proj.pluginManager.withPlugin('com.android.library') {
+        proj.afterEvaluate {
+            def libExt = proj.extensions.findByName('android')
+            if (libExt != null) {
+                try { libExt.lint.abortOnError = false; libExt.lint.checkReleaseBuilds = false } catch (ignored) {}
+            }
+        }
+    }
+    proj.pluginManager.withPlugin('org.jetbrains.kotlin.android') {
+        proj.afterEvaluate {
+            try {
+                def androidExt2 = proj.extensions.findByName('android')
+                def tgt = null
+                try { tgt = androidExt2?.compileOptions?.targetCompatibility } catch (ignored) {}
+                def tgtMajor = 17
+                if (tgt != null) {
+                    try { tgtMajor = Integer.parseInt(org.gradle.api.JavaVersion.toVersion(tgt).majorVersion) } catch (ignored) {}
+                }
+                def kotlinExt = proj.extensions.findByName('kotlin')
+                if (kotlinExt != null) {
+                    def targetStr = Integer.toString(tgtMajor)
+                    try {
+                        def enumCls = kotlinExt.class.classLoader.loadClass('org.jetbrains.kotlin.gradle.dsl.JvmTarget')
+                        kotlinExt.compilerOptions?.jvmTarget?.set(enumCls.fromTarget(targetStr))
+                    } catch (ignored) {
+                        try { kotlinExt.kotlinOptions?.jvmTarget = targetStr } catch (ignored2) {}
+                    }
+                }
+            } catch (ignored) {}
+        }
+    }
+    proj.pluginManager.withPlugin('com.google.gms.google-services') {
+        proj.afterEvaluate {
+            try {
+                def gs = proj.extensions.findByName('googleServices')
+                if (gs != null) {
+                    def cls = Class.forName('com.google.gms.googleservices.GoogleServicesPlugin$MissingGoogleServicesStrategy', true, gs.class.classLoader)
+                    gs.missingGoogleServicesStrategy = Enum.valueOf(cls, 'WARN')
+                }
+            } catch (ignored) {}
+        }
+    }
+    proj.tasks.configureEach { t ->
+        try {
+            if (t.name != null && t.name.toLowerCase().contains('lintvital')) {
+                t.enabled = false
+            }
+        } catch (ignored) {}
+    }
+}

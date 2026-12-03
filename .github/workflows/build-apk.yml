@@ -1,0 +1,73 @@
+name: Build glass-music2 Debug APK
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+      - name: Prepare Android Environment
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            elif grep -rq "debug.keystore" . --include="*.gradle" --include="*.gradle.kts" 2>/dev/null; then
+              keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+          if [ ! -f .env ]; then
+            if [ -f .env.example ]; then cp .env.example .env; else touch .env; fi
+          fi
+          for SDKMGR in "${ANDROID_HOME}/cmdline-tools"/*/bin/sdkmanager "${ANDROID_HOME}/tools/bin/sdkmanager"; do
+            if [ -x "$SDKMGR" ]; then
+              yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            fi
+          done
+          for SDKMGR in "${ANDROID_HOME}/cmdline-tools"/*/bin/sdkmanager "${ANDROID_HOME}/tools/bin/sdkmanager"; do
+            if [ -x "$SDKMGR" ]; then
+              "$SDKMGR" "platforms;android-36" >/dev/null 2>&1 || true
+            fi
+          done
+          python3 .zipforge/apply_android_branding.py --app-name "Glass Music2" --version-name "1.0.0" --version-code "1" --icon-path ".zipforge/app_icon.png" --fg-path ".zipforge/app_icon_fg.png" --bg-path ".zipforge/app_icon_bg.png"
+          mkdir -p ~/.gradle/init.d
+          cp .zipforge/zipforge_init.gradle ~/.gradle/init.d/zipforge-customize.gradle
+          printf "org.gradle.caching=true\norg.gradle.parallel=true\norg.gradle.java.installations.auto-download=true\nandroid.useAndroidX=true\nandroid.enableJetifier=true\nandroid.suppressUnsupportedCompileSdk=34,35,36\norg.gradle.jvmargs=-Xmx2560m -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8\n" >> ~/.gradle/gradle.properties
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Debug APK
+        run: |
+          set -o pipefail
+          BUILD_OK=0
+          for ATTEMPT in 1 2 3 4 5; do
+            echo "::notice::ZipForge Build Attempt $ATTEMPT/5"
+            if gradle assembleDebug --no-daemon --build-cache --console=plain 2>&1 | tee /tmp/zipforge_build.log; then
+              BUILD_OK=1
+              break
+            fi
+            if [ "$ATTEMPT" -lt 5 ]; then
+              echo "::notice::ZipForge Auto-Heal analyzing build errors..."
+              if python3 .zipforge/auto_heal.py /tmp/zipforge_build.log; then
+                echo "::notice::Auto-Heal patched issue(s); retrying build..."
+              else
+                echo "No automatic patch matched remaining error."
+                break
+              fi
+            fi
+          done
+          if [ "$BUILD_OK" -ne 1 ]; then exit 1; fi
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glass-music2-apk
+          path: '**/build/outputs/apk/**/*.apk'
